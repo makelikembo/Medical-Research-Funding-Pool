@@ -9,10 +9,14 @@
 (define-constant err-invalid-amount (err u107))
 (define-constant err-not-researcher (err u108))
 (define-constant err-funding-goal-not-met (err u109))
+(define-constant err-milestone-not-found (err u110))
+(define-constant err-milestone-already-completed (err u111))
+(define-constant err-no-milestones-defined (err u112))
 
 (define-data-var total-pool-funds uint u0)
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-researcher-id uint u1)
+(define-data-var next-milestone-id uint u1)
 
 (define-map researchers
     { researcher-id: uint }
@@ -75,6 +79,29 @@
     {
         total-contributed: uint,
         proposals-supported: uint,
+    }
+)
+
+(define-map milestones
+    { milestone-id: uint }
+    {
+        proposal-id: uint,
+        title: (string-ascii 100),
+        description: (string-ascii 500),
+        funding-amount: uint,
+        target-block: uint,
+        completed: bool,
+        completion-block: uint,
+        verified-by: (optional principal),
+    }
+)
+
+(define-map proposal-milestones
+    { proposal-id: uint }
+    {
+        milestone-ids: (list 10 uint),
+        total-milestones: uint,
+        completed-milestones: uint,
     }
 )
 
@@ -531,6 +558,136 @@
     )
 )
 
+(define-public (create-milestone
+        (proposal-id uint)
+        (title (string-ascii 100))
+        (description (string-ascii 500))
+        (funding-amount uint)
+        (target-blocks uint)
+    )
+    (let (
+            (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id })
+                err-not-found
+            ))
+            (researcher-id (get researcher-id proposal))
+            (researcher (unwrap! (map-get? researchers { researcher-id: researcher-id })
+                err-not-found
+            ))
+            (milestone-id (var-get next-milestone-id))
+            (current-milestones (default-to {
+                milestone-ids: (list),
+                total-milestones: u0,
+                completed-milestones: u0,
+            }
+                (map-get? proposal-milestones { proposal-id: proposal-id })
+            ))
+        )
+        (asserts! (is-eq tx-sender (get wallet researcher)) err-not-researcher)
+        (asserts! (> funding-amount u0) err-invalid-amount)
+        (asserts! (> target-blocks u0) err-invalid-amount)
+        (asserts! (< (len (get milestone-ids current-milestones)) u10)
+            err-invalid-amount
+        )
+        (map-set milestones { milestone-id: milestone-id } {
+            proposal-id: proposal-id,
+            title: title,
+            description: description,
+            funding-amount: funding-amount,
+            target-block: (+ burn-block-height target-blocks),
+            completed: false,
+            completion-block: u0,
+            verified-by: none,
+        })
+        (map-set proposal-milestones { proposal-id: proposal-id } {
+            milestone-ids: (unwrap!
+                (as-max-len?
+                    (append (get milestone-ids current-milestones) milestone-id)
+                    u10
+                )
+                err-invalid-amount
+            ),
+            total-milestones: (+ (get total-milestones current-milestones) u1),
+            completed-milestones: (get completed-milestones current-milestones),
+        })
+        (var-set next-milestone-id (+ milestone-id u1))
+        (ok milestone-id)
+    )
+)
+
+(define-public (complete-milestone (milestone-id uint))
+    (let (
+            (milestone (unwrap! (map-get? milestones { milestone-id: milestone-id })
+                err-milestone-not-found
+            ))
+            (proposal-id (get proposal-id milestone))
+            (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id })
+                err-not-found
+            ))
+            (researcher-id (get researcher-id proposal))
+            (researcher (unwrap! (map-get? researchers { researcher-id: researcher-id })
+                err-not-found
+            ))
+        )
+        (asserts! (is-eq tx-sender (get wallet researcher)) err-not-researcher)
+        (asserts! (not (get completed milestone)) err-milestone-already-completed)
+        (map-set milestones { milestone-id: milestone-id }
+            (merge milestone {
+                completed: true,
+                completion-block: burn-block-height,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (verify-and-release-milestone (milestone-id uint))
+    (let (
+            (milestone (unwrap! (map-get? milestones { milestone-id: milestone-id })
+                err-milestone-not-found
+            ))
+            (proposal-id (get proposal-id milestone))
+            (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id })
+                err-not-found
+            ))
+            (researcher-id (get researcher-id proposal))
+            (researcher (unwrap! (map-get? researchers { researcher-id: researcher-id })
+                err-not-found
+            ))
+            (funding-amount (get funding-amount milestone))
+            (milestone-data (get milestone-ids
+                (unwrap!
+                    (map-get? proposal-milestones { proposal-id: proposal-id })
+                    err-not-found
+                )))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (get completed milestone) err-invalid-amount)
+        (asserts! (is-none (get verified-by milestone))
+            err-milestone-already-completed
+        )
+        (asserts! (get approved proposal) err-proposal-active)
+        (try! (as-contract (stx-transfer? funding-amount tx-sender (get wallet researcher))))
+        (var-set total-pool-funds (- (var-get total-pool-funds) funding-amount))
+        (map-set milestones { milestone-id: milestone-id }
+            (merge milestone { verified-by: (some tx-sender) })
+        )
+        (let ((milestone-tracker (unwrap! (map-get? proposal-milestones { proposal-id: proposal-id })
+                err-not-found
+            )))
+            (map-set proposal-milestones { proposal-id: proposal-id }
+                (merge milestone-tracker { completed-milestones: (+ (get completed-milestones milestone-tracker) u1) })
+            )
+        )
+        (map-set researchers { researcher-id: researcher-id }
+            (merge researcher {
+                total-funded: (+ (get total-funded researcher) funding-amount),
+                reputation-score: (+ (get reputation-score researcher) u5),
+            })
+        )
+        (ok funding-amount)
+    )
+)
+
 (define-read-only (get-proposal-timeline (proposal-id uint))
     (match (map-get? proposals { proposal-id: proposal-id })
         proposal
@@ -549,5 +706,60 @@
             current-block: u0,
             blocks-remaining: u0,
         }
+    )
+)
+
+(define-read-only (get-milestone (milestone-id uint))
+    (map-get? milestones { milestone-id: milestone-id })
+)
+
+(define-read-only (get-proposal-milestones (proposal-id uint))
+    (map-get? proposal-milestones { proposal-id: proposal-id })
+)
+
+(define-read-only (get-milestone-progress (proposal-id uint))
+    (match (map-get? proposal-milestones { proposal-id: proposal-id })
+        milestones-data
+        {
+            total-milestones: (get total-milestones milestones-data),
+            completed-milestones: (get completed-milestones milestones-data),
+            progress-percentage: (if (is-eq (get total-milestones milestones-data) u0)
+                u0
+                (*
+                    (/ (get completed-milestones milestones-data)
+                        (get total-milestones milestones-data)
+                    )
+                    u100
+                )
+            ),
+        }
+        {
+            total-milestones: u0,
+            completed-milestones: u0,
+            progress-percentage: u0,
+        }
+    )
+)
+
+(define-read-only (get-next-milestone-id)
+    (var-get next-milestone-id)
+)
+
+(define-read-only (calculate-total-milestone-funding (proposal-id uint))
+    (match (map-get? proposal-milestones { proposal-id: proposal-id })
+        milestone-data (fold calculate-milestone-funding-sum (get milestone-ids milestone-data)
+            u0
+        )
+        u0
+    )
+)
+
+(define-private (calculate-milestone-funding-sum
+        (milestone-id uint)
+        (acc uint)
+    )
+    (match (map-get? milestones { milestone-id: milestone-id })
+        milestone (+ acc (get funding-amount milestone))
+        acc
     )
 )
