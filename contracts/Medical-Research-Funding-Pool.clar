@@ -248,6 +248,64 @@
     )
 )
 
+(define-public (contribute-fixed-amount
+        (proposal-id uint)
+        (amount uint)
+    )
+    (let (
+            (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id })
+                err-not-found
+            ))
+            (current-funding (get current-funding proposal))
+            (funding-goal (get funding-goal proposal))
+            (current-block burn-block-height)
+            (existing-contribution (default-to {
+                amount: u0,
+                block-height: u0,
+            }
+                (map-get? contributions {
+                    proposal-id: proposal-id,
+                    contributor: tx-sender,
+                })
+            ))
+            (donor-data (default-to {
+                total-contributed: u0,
+                proposals-supported: u0,
+            }
+                (map-get? donor-contributions { donor: tx-sender })
+            ))
+            (remaining (if (> funding-goal current-funding)
+                (- funding-goal current-funding)
+                u0
+            ))
+        )
+        (asserts! (< current-block (get end-block proposal)) err-proposal-ended)
+        (asserts! (get approved proposal) err-proposal-active)
+        (asserts! (> amount u0) err-invalid-amount)
+        (asserts! (> remaining u0) err-funding-goal-not-met)
+        (asserts! (<= amount remaining) err-invalid-amount)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (var-set total-pool-funds (+ (var-get total-pool-funds) amount))
+        (map-set proposals { proposal-id: proposal-id }
+            (merge proposal { current-funding: (+ current-funding amount) })
+        )
+        (map-set contributions {
+            proposal-id: proposal-id,
+            contributor: tx-sender,
+        } {
+            amount: (+ (get amount existing-contribution) amount),
+            block-height: current-block,
+        })
+        (map-set donor-contributions { donor: tx-sender } {
+            total-contributed: (+ (get total-contributed donor-data) amount),
+            proposals-supported: (if (is-eq (get amount existing-contribution) u0)
+                (+ (get proposals-supported donor-data) u1)
+                (get proposals-supported donor-data)
+            ),
+        })
+        (ok amount)
+    )
+)
 (define-public (approve-proposal (proposal-id uint))
     (let (
             (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id })
