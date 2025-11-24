@@ -105,6 +105,18 @@
     }
 )
 
+(define-private (record-donor-badge
+        (donor principal)
+        (amount uint)
+    )
+    (match (contract-call? .donor-badges record-contribution donor amount)
+        result
+        true
+        error-value
+        true
+    )
+)
+
 (define-public (register-researcher
         (name (string-ascii 100))
         (institution (string-ascii 100))
@@ -244,6 +256,7 @@
                 (get proposals-supported donor-data)
             ),
         })
+        (record-donor-badge tx-sender amount)
         (ok amount)
     )
 )
@@ -303,6 +316,7 @@
                 (get proposals-supported donor-data)
             ),
         })
+        (record-donor-badge tx-sender amount)
         (ok amount)
     )
 )
@@ -553,6 +567,7 @@
         (asserts! (> amount u0) err-insufficient-funds)
         (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
         (var-set total-pool-funds (+ (var-get total-pool-funds) amount))
+        (record-donor-badge tx-sender amount)
         (ok amount)
     )
 )
